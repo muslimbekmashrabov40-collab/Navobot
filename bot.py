@@ -5,6 +5,7 @@ import html
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -63,13 +64,16 @@ def soundcloud_backup(url: str, folder: str) -> tuple[list[str], str]:
     if not title:
         return [], ""
     opts = base_options() | {"extract_flat": True}
-    with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"scsearch10:{title}", download=False)
-    for item in info.get("entries", []):
-        seconds = (item or {}).get("duration") or 0
+    items = []
+    for query in clean_titles(title):
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"scsearch10:{query}", download=False)
         # 30 soniyalik parcha va ancha qisqa yozuvlarni olmaymiz
-        if seconds < 60 or seconds < length * 0.8:
-            continue
+        items = [e for e in info.get("entries", []) if e
+                 and (e.get("duration") or 0) >= max(60, length * 0.8)]
+        if items:
+            break
+    for item in items[:3]:
         target = tempfile.mkdtemp(dir=folder)
         try:
             files = download(item["url"], "mp3", target)
@@ -106,22 +110,38 @@ def base_options(folder: str | None = None) -> dict:
 
 
 def search(query: str, concert: bool) -> list[dict]:
+    """YouTube va SoundCloud natijalarini birga qaytaradi."""
     if concert:
         query += " konsert"
-    count = 30 if concert else 8
-    for prefix in ("ytsearch", "scsearch"):    # YouTube ishlamasa SoundCloud
+    results = {}
+    for prefix in ("ytsearch", "scsearch"):
         try:
             opts = base_options() | {"extract_flat": True}
             with YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"{prefix}{count}:{query}", download=False)
+                info = ydl.extract_info(f"{prefix}20:{query}", download=False)
             items = [e for e in info.get("entries", []) if e and e.get("url")]
+            if prefix == "scsearch":    # 30 soniyalik parchalarni olib tashlaymiz
+                items = [e for e in items if (e.get("duration") or 0) >= 60]
             if concert:    # 15 daqiqadan uzunlari birinchi chiqadi
                 items.sort(key=lambda e: (e.get("duration") or 0) < 900)
-            if items:
-                return items[:8]
+            results[prefix] = items
         except Exception as error:
             log.warning("%s qidiruvi ishlamadi: %s", prefix, error)
-    return []
+    sc = results.get("scsearch", [])[:5]
+    for item in sc:
+        item["source"] = "sc"
+    return sc + results.get("ytsearch", [])[:10 - len(sc)]
+
+
+def clean_titles(title: str) -> list[str]:
+    """"Nomi (Official Music Video) 2008 | ..." dan sodda so'rovlar yasaydi."""
+    text = re.sub(r"[(\[{].*?([)\]}]|$)", " ", title)
+    text = re.sub(r"(?i)\b(official|music|video|clip|klip|audio|hd|4k|mp3|"
+                  r"premyera|yangi|\d{4}|yil)\b", " ", text)
+    text = " ".join(text.split("|")[0].split())
+    words = re.findall(r"[\w'ʻʼ‘’]+", text)
+    queries = [title, text, " ".join(words[:4])]
+    return list(dict.fromkeys(q for q in queries if q))
 
 
 def download(url: str, kind: str, folder: str) -> list[str]:
@@ -223,6 +243,9 @@ async def concert_search(message: Message):
 
 def format_buttons(key: str) -> InlineKeyboardMarkup:
     url = links.get(key, "")
+    if "soundcloud." in url:    # SoundCloud'da faqat audio bor
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="🎵 MP3", callback_data=f"d:mp3:{key}")]])
     photos = not any(s in url for s in ("youtube.", "youtu.be", "soundcloud."))
     def button(text, kind):
         return InlineKeyboardButton(text=text, callback_data=f"d:{kind}:{key}")
@@ -261,9 +284,10 @@ async def on_text(message: Message):
         length = f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
         title = (item.get("title") or "Nomsiz")[:48]
         rows.append([InlineKeyboardButton(
-            text=f"{title} ({length})",
+            text=("☁️ " if item.get("source") == "sc" else "▶️ ")
+            + f"{title} ({length})",
             callback_data=f"p:{remember(item['url'])}")])
-    await wait.edit_text("Tanlang:",
+    await wait.edit_text("Tanlang (☁️ belgilisi ishonchliroq yuklanadi):",
                          reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
@@ -324,7 +348,7 @@ async def get_file(call: CallbackQuery):
                         log.exception("Zaxira manba ishlamadi")
                     await status.edit_text(
                         "YouTube to'sdi va boshqa manbada topilmadi. "
-                        "cookies.txt qo'shilsa yuklanadi.")
+                        "Ro'yxatdan ☁️ belgilisini tanlang yoki cookies.txt qo'shing.")
                 elif blocked:
                     await status.edit_text("Sayt akkaunt talab qilyapti (cookies.txt kerak).")
                 else:
@@ -381,4 +405,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-  
