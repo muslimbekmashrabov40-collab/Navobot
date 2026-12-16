@@ -2,13 +2,15 @@
 import asyncio
 import glob
 import html
+import json
 import logging
 import os
 import secrets
 import shutil
 import subprocess
 import tempfile
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+from urllib.request import urlopen
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -41,6 +43,42 @@ MENU = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 concert_mode: set[int] = set()
+found: dict[str, tuple[str, float]] = {}   # havola -> (nomi, davomiyligi)
+
+
+def title_of(url: str) -> tuple[str, float]:
+    if url in found:
+        return found[url]
+    try:    # tashlangan YouTube havolasining nomini olamiz
+        api = "https://www.youtube.com/oembed?format=json&url=" + quote(url, safe="")
+        with urlopen(api, timeout=20) as reply:
+            return json.load(reply)["title"], 0
+    except Exception:
+        return "", 0
+
+
+def soundcloud_backup(url: str, folder: str) -> tuple[list[str], str]:
+    """YouTube to'ssa, shu nomli yozuvni SoundCloud'dan qidiradi."""
+    title, length = title_of(url)
+    if not title:
+        return [], ""
+    opts = base_options() | {"extract_flat": True}
+    with YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"scsearch10:{title}", download=False)
+    for item in info.get("entries", []):
+        seconds = (item or {}).get("duration") or 0
+        # 30 soniyalik parcha va ancha qisqa yozuvlarni olmaymiz
+        if seconds < 60 or seconds < length * 0.8:
+            continue
+        target = tempfile.mkdtemp(dir=folder)
+        try:
+            files = download(item["url"], "mp3", target)
+        except Exception as error:
+            log.warning("SoundCloud: %s", error)
+            continue
+        if files:
+            return files, item.get("title") or title
+    return [], ""
 
 
 def remember(url: str) -> str:
@@ -214,6 +252,9 @@ async def on_text(message: Message):
         return
     rows = []
     for item in items:
+        found[item["url"]] = (item.get("title") or "", item.get("duration") or 0)
+        while len(found) > 2000:
+            found.pop(next(iter(found)))
         total = int(item.get("duration") or 0)
         h, rest = divmod(total, 3600)
         m, s = divmod(rest, 60)
@@ -264,11 +305,30 @@ async def get_file(call: CallbackQuery):
             except Exception as error:
                 log.exception("Yuklashda xato")
                 reason = str(error)
-                if "Sign in" in reason or "login" in reason.lower():
-                    text = "Sayt akkaunt talab qilyapti (cookies.txt kerak)."
+                blocked = "Sign in" in reason or "login" in reason.lower()
+                youtube = "youtu" in (urlparse(url).hostname or "")
+                if blocked and youtube:
+                    try:
+                        await status.edit_text("YouTube to'sdi, boshqa manbadan qidiryapman...")
+                        files, name = await asyncio.to_thread(
+                            soundcloud_backup, url, folder)
+                        if files:
+                            await call.message.answer(
+                                "ℹ️ SoundCloud'dan MP3 topildi (boshqa variant "
+                                "bo'lishi mumkin): " + html.escape(name))
+                            for path in files:
+                                await send(call.message, path)
+                            await status.delete()
+                            return
+                    except Exception:
+                        log.exception("Zaxira manba ishlamadi")
+                    await status.edit_text(
+                        "YouTube to'sdi va boshqa manbada topilmadi. "
+                        "cookies.txt qo'shilsa yuklanadi.")
+                elif blocked:
+                    await status.edit_text("Sayt akkaunt talab qilyapti (cookies.txt kerak).")
                 else:
-                    text = "Yuklab bo'lmadi: " + html.escape(reason[-300:])
-                await status.edit_text(text)
+                    await status.edit_text("Yuklab bo'lmadi: " + html.escape(reason[-300:]))
 
 
 async def send(message: Message, path: str):
@@ -321,3 +381,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+  
